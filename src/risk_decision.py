@@ -16,11 +16,27 @@ from pathlib import Path
 #   3. Recommended action
 #   4. Explainable feature contributions
 #
-# Decision policy:
+# DYNAMIC DECISION POLICY
+# -----------------------
+# The operating threshold can be supplied by the application.
 #
-#   LOW    -> APPROVE
-#   MEDIUM -> VERIFY
-#   HIGH   -> BLOCK
+# Example:
+#
+#   Operating threshold = 0.50
+#   Verify threshold    = 0.25
+#   Block threshold     = 0.50
+#
+# Therefore:
+#
+#   LOW    -> probability < 0.25
+#   MEDIUM -> 0.25 <= probability < 0.50
+#   HIGH   -> probability >= 0.50
+#
+# The verification threshold is always 50% of the selected
+# operating/block threshold.
+#
+# This allows the Policy Simulator and Transaction Analyzer
+# to use the SAME decision policy.
 #
 # IMPORTANT
 # ---------
@@ -51,14 +67,27 @@ MODEL_PATH = Path(
 
 
 # ============================================================
-# DECISION POLICY
+# DYNAMIC DECISION POLICY
 # ============================================================
 
-# Fraud probability >= this value -> BLOCK
-BLOCK_THRESHOLD = 0.50
+# Default operating/block threshold.
+#
+# This is used when the application does not explicitly
+# provide another threshold.
+DEFAULT_OPERATING_THRESHOLD = 0.50
 
-# Fraud probability >= this value -> VERIFY
-VERIFY_THRESHOLD = 0.20
+
+# Verification threshold is 50% of the operating threshold.
+#
+# Example:
+#
+# Operating threshold = 0.60
+# Verification threshold = 0.30
+#
+# Operating threshold = 0.40
+# Verification threshold = 0.20
+VERIFY_THRESHOLD_RATIO = 0.50
+
 
 # Number of strongest model contributions to display
 TOP_EXPLANATIONS = 5
@@ -422,14 +451,51 @@ def prepare_features(
 # ============================================================
 
 def get_risk_level(
-    probability
+    probability,
+    operating_threshold=DEFAULT_OPERATING_THRESHOLD
 ):
 
-    if probability >= BLOCK_THRESHOLD:
+    """
+    Convert fraud probability into a risk level using
+    the currently selected operating policy.
+
+    Policy:
+
+        LOW
+            probability < verification threshold
+
+        MEDIUM
+            verification threshold <= probability
+            < operating threshold
+
+        HIGH
+            probability >= operating threshold
+
+    The verification threshold is dynamically calculated
+    as 50% of the operating threshold.
+    """
+
+    # --------------------------------------------------------
+    # Validate threshold
+    # --------------------------------------------------------
+
+    if not 0.01 <= operating_threshold <= 0.99:
+
+        raise ValueError(
+            "Operating threshold must be between "
+            "0.01 and 0.99."
+        )
+
+    verify_threshold = (
+        operating_threshold
+        * VERIFY_THRESHOLD_RATIO
+    )
+
+    if probability >= operating_threshold:
 
         return "HIGH"
 
-    elif probability >= VERIFY_THRESHOLD:
+    elif probability >= verify_threshold:
 
         return "MEDIUM"
 
@@ -443,14 +509,42 @@ def get_risk_level(
 # ============================================================
 
 def get_action(
-    probability
+    probability,
+    operating_threshold=DEFAULT_OPERATING_THRESHOLD
 ):
 
-    if probability >= BLOCK_THRESHOLD:
+    """
+    Convert fraud probability into a business action
+    using the currently selected operating threshold.
+
+    Policy:
+
+        LOW    -> APPROVE
+        MEDIUM -> VERIFY
+        HIGH   -> BLOCK
+    """
+
+    # --------------------------------------------------------
+    # Validate threshold
+    # --------------------------------------------------------
+
+    if not 0.01 <= operating_threshold <= 0.99:
+
+        raise ValueError(
+            "Operating threshold must be between "
+            "0.01 and 0.99."
+        )
+
+    verify_threshold = (
+        operating_threshold
+        * VERIFY_THRESHOLD_RATIO
+    )
+
+    if probability >= operating_threshold:
 
         return "BLOCK"
 
-    elif probability >= VERIFY_THRESHOLD:
+    elif probability >= verify_threshold:
 
         return "VERIFY"
 
@@ -574,7 +668,8 @@ def generate_explanation(
 # ============================================================
 
 def analyze_transaction(
-    transaction_id
+    transaction_id,
+    operating_threshold=DEFAULT_OPERATING_THRESHOLD
 ):
 
     print(
@@ -587,6 +682,32 @@ def analyze_transaction(
 
     print(
         "=" * 70
+    )
+
+    # --------------------------------------------------------
+    # Validate dynamic operating threshold
+    # --------------------------------------------------------
+
+    if not 0.01 <= operating_threshold <= 0.99:
+
+        raise ValueError(
+            "Operating threshold must be between "
+            "0.01 and 0.99."
+        )
+
+    verify_threshold = (
+        operating_threshold
+        * VERIFY_THRESHOLD_RATIO
+    )
+
+    print(
+        f"\nOperating threshold: "
+        f"{operating_threshold:.2f}"
+    )
+
+    print(
+        f"Verification threshold: "
+        f"{verify_threshold:.2f}"
     )
 
     # --------------------------------------------------------
@@ -689,11 +810,13 @@ def analyze_transaction(
     # --------------------------------------------------------
 
     risk_level = get_risk_level(
-        probability
+        probability,
+        operating_threshold
     )
 
     action = get_action(
-        probability
+        probability,
+        operating_threshold
     )
 
     # --------------------------------------------------------
@@ -731,6 +854,16 @@ def analyze_transaction(
     print(
         f"Fraud Probability:    "
         f"{probability * 100:.2f}%"
+    )
+
+    print(
+        f"Verification Threshold:"
+        f" {verify_threshold:.2f}"
+    )
+
+    print(
+        f"Operating Threshold:  "
+        f"{operating_threshold:.2f}"
     )
 
     print(
@@ -811,7 +944,7 @@ def analyze_transaction(
 
         print(
             "Reason: Fraud probability "
-            "crosses the block threshold."
+            "crosses the operating block threshold."
         )
 
         print(
@@ -829,7 +962,7 @@ def analyze_transaction(
         print(
             "Reason: Transaction shows "
             "meaningful fraud risk but "
-            "does not cross the block threshold."
+            "does not cross the operating block threshold."
         )
 
         print(
@@ -878,6 +1011,12 @@ def analyze_transaction(
         "fraud_probability":
             probability,
 
+        "operating_threshold":
+            operating_threshold,
+
+        "verify_threshold":
+            verify_threshold,
+
         "risk_level":
             risk_level,
 
@@ -921,8 +1060,15 @@ def main():
             "TransactionID must be an integer."
         )
 
+    # --------------------------------------------------------
+    # CLI uses the default operating threshold.
+    #
+    # Streamlit can supply its own dynamic threshold.
+    # --------------------------------------------------------
+
     analyze_transaction(
-        transaction_id
+        transaction_id,
+        operating_threshold=DEFAULT_OPERATING_THRESHOLD
     )
 
 
