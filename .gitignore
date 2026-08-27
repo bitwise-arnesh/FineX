@@ -216,3 +216,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local virtual environment
+.venv/
+
+# Local datasets and processed data
+data/
+
+# Model files
+models/*.pkl
+models/*.joblib
+models/*.bin
