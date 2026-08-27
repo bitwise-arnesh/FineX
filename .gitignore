@@ -227,3 +227,5 @@ data/
 models/*.pkl
 models/*.joblib
 models/*.bin
+
+models/*.txt
