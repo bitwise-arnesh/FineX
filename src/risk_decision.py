@@ -1,68 +1,148 @@
+import sys
+from pathlib import Path
+from urllib.request import Request, urlopen
+import shutil
+
 import pandas as pd
 import lightgbm as lgb
-
-from pathlib import Path
 
 
 # ============================================================
 # FineX — AI Risk Decision Engine
 #
-# PURPOSE
-# -------
-# Convert the final LightGBM fraud prediction into:
+# DEPLOYMENT ARCHITECTURE
+# ----------------------
 #
-#   1. Fraud probability
-#   2. Risk level
-#   3. Recommended action
-#   4. Explainable feature contributions
+# Large inference artifacts are stored on Hugging Face:
 #
-# DYNAMIC DECISION POLICY
-# -----------------------
-# The operating threshold can be supplied by the application.
+#   Hugging Face Dataset:
+#   arneshbera/FineX-storage
 #
-# Example:
+#   features_base.csv
+#   lightgbm_final.txt
 #
-#   Operating threshold = 0.50
-#   Verify threshold    = 0.25
-#   Block threshold     = 0.50
+# The Streamlit application does NOT require these large files
+# to be committed into GitHub.
+#
+# The model is downloaded once and cached locally.
+#
+# The feature dataset is read in chunks so that the complete
+# 763 MB CSV does not have to be loaded into RAM.
+#
+#
+# DECISION POLICY
+# ---------------
+#
+# Operating threshold:
+#
+#   probability >= operating threshold
+#       -> HIGH
+#       -> BLOCK
+#
+# Verification threshold:
+#
+#   operating threshold * 0.50
 #
 # Therefore:
 #
-#   LOW    -> probability < 0.25
-#   MEDIUM -> 0.25 <= probability < 0.50
-#   HIGH   -> probability >= 0.50
+#   probability < verify threshold
+#       -> LOW
+#       -> APPROVE
 #
-# The verification threshold is always 50% of the selected
-# operating/block threshold.
+#   verify threshold <= probability < operating threshold
+#       -> MEDIUM
+#       -> VERIFY
 #
-# This allows the Policy Simulator and Transaction Analyzer
-# to use the SAME decision policy.
+#   probability >= operating threshold
+#       -> HIGH
+#       -> BLOCK
 #
-# IMPORTANT
-# ---------
-# The inference dataframe must use the exact feature schema
-# used when training the final LightGBM model.
 #
-# The saved LightGBM model contains:
+# MODEL
+# -----
+#
+# Final LightGBM model:
 #
 #   448 total features
 #   31 categorical feature definitions
 #
-# We reconstruct the categorical schema directly from the
-# saved Booster rather than guessing it from CSV dtypes.
+# The categorical schema is recovered from the saved Booster.
+#
+# IMPORTANT
+# ---------
+#
+# The inference dataframe must preserve the exact feature schema
+# used when the final model was trained.
 # ============================================================
 
 
 # ============================================================
-# PATHS
+# HUGGING FACE CONFIGURATION
 # ============================================================
 
-DATA_PATH = Path(
-    "data/processed/features_base.csv"
+HF_BASE_URL = (
+    "https://huggingface.co/datasets/"
+    "arneshbera/FineX-storage/resolve/main"
 )
 
-MODEL_PATH = Path(
-    "models/lightgbm_final.txt"
+HF_FEATURES_URL = (
+    f"{HF_BASE_URL}/features_base.csv"
+)
+
+HF_MODEL_URL = (
+    f"{HF_BASE_URL}/lightgbm_final.txt"
+)
+
+
+# ============================================================
+# LOCAL PROJECT PATHS
+# ============================================================
+
+PROJECT_ROOT = (
+    Path(__file__).resolve().parents[1]
+)
+
+LOCAL_DATA_PATH = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+    / "features_base.csv"
+)
+
+LOCAL_MODEL_PATH = (
+    PROJECT_ROOT
+    / "models"
+    / "lightgbm_final.txt"
+)
+
+
+# ============================================================
+# STREAMLIT / CLOUD CACHE DIRECTORY
+# ============================================================
+#
+# Streamlit Cloud provides writable temporary storage.
+#
+# The LightGBM model is only ~5 MB, so keeping a cached local
+# copy avoids downloading it for every transaction analysis.
+#
+# The feature CSV is intentionally NOT permanently copied here.
+# It is streamed/read in chunks from Hugging Face.
+# ============================================================
+
+CACHE_DIR = (
+    Path("/tmp")
+    / "finex_cache"
+)
+
+CACHE_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+CACHED_MODEL_PATH = (
+    CACHE_DIR
+    / "lightgbm_final.txt"
 )
 
 
@@ -70,55 +150,225 @@ MODEL_PATH = Path(
 # DYNAMIC DECISION POLICY
 # ============================================================
 
-# Default operating/block threshold.
-#
-# This is used when the application does not explicitly
-# provide another threshold.
 DEFAULT_OPERATING_THRESHOLD = 0.50
 
-
-# Verification threshold is 50% of the operating threshold.
-#
-# Example:
-#
-# Operating threshold = 0.60
-# Verification threshold = 0.30
-#
-# Operating threshold = 0.40
-# Verification threshold = 0.20
 VERIFY_THRESHOLD_RATIO = 0.50
 
-
-# Number of strongest model contributions to display
 TOP_EXPLANATIONS = 5
+
+
+# ============================================================
+# FEATURE CSV CHUNK SIZE
+# ============================================================
+#
+# The original features_base.csv is large.
+#
+# Reading the entire file with:
+#
+#     pd.read_csv(...)
+#
+# can consume several GB of RAM after pandas expands the CSV.
+#
+# Instead we read manageable chunks and search for the requested
+# TransactionID.
+# ============================================================
+
+CSV_CHUNK_SIZE = 25_000
+
+
+# ============================================================
+# DOWNLOAD HELPER
+# ============================================================
+
+def download_file(
+    url,
+    destination,
+):
+    """
+    Download a remote file to a local destination.
+
+    Uses urllib from Python's standard library so this module
+    does not require another external dependency.
+
+    The Hugging Face resolve URL automatically follows the
+    repository's file redirect.
+    """
+
+    destination = Path(
+        destination
+    )
+
+    destination.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temporary_destination = (
+        destination.with_suffix(
+            destination.suffix + ".download"
+        )
+    )
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": "FineX/1.0"
+        },
+    )
+
+    try:
+
+        with urlopen(
+            request,
+            timeout=120,
+        ) as response:
+
+            with open(
+                temporary_destination,
+                "wb",
+            ) as output_file:
+
+                shutil.copyfileobj(
+                    response,
+                    output_file,
+                    length=1024 * 1024,
+                )
+
+        temporary_destination.replace(
+            destination
+        )
+
+    except Exception:
+
+        if temporary_destination.exists():
+
+            temporary_destination.unlink()
+
+        raise
+
+
+# ============================================================
+# RESOLVE MODEL PATH
+# ============================================================
+
+def resolve_model_path():
+    """
+    Resolve the final LightGBM model.
+
+    Priority:
+
+        1. Cached Hugging Face download
+        2. Local project model
+        3. Fresh Hugging Face download
+    """
+
+    # --------------------------------------------------------
+    # Cached deployment copy
+    # --------------------------------------------------------
+
+    if CACHED_MODEL_PATH.exists():
+
+        if (
+            CACHED_MODEL_PATH.stat().st_size
+            > 0
+        ):
+
+            return CACHED_MODEL_PATH
+
+
+    # --------------------------------------------------------
+    # Local development model
+    # --------------------------------------------------------
+
+    if LOCAL_MODEL_PATH.exists():
+
+        return LOCAL_MODEL_PATH
+
+
+    # --------------------------------------------------------
+    # Hugging Face model
+    # --------------------------------------------------------
+
+    try:
+
+        download_file(
+            HF_MODEL_URL,
+            CACHED_MODEL_PATH,
+        )
+
+    except Exception as error:
+
+        raise FileNotFoundError(
+            "\nFinal LightGBM model could not be loaded.\n\n"
+            f"Local path:\n"
+            f"{LOCAL_MODEL_PATH}\n\n"
+            f"Hugging Face URL:\n"
+            f"{HF_MODEL_URL}\n\n"
+            f"Download error:\n"
+            f"{error}"
+        ) from error
+
+
+    if not CACHED_MODEL_PATH.exists():
+
+        raise FileNotFoundError(
+            "LightGBM model download completed "
+            "but the cached file does not exist."
+        )
+
+
+    if CACHED_MODEL_PATH.stat().st_size == 0:
+
+        raise ValueError(
+            "Downloaded LightGBM model is empty."
+        )
+
+
+    return CACHED_MODEL_PATH
 
 
 # ============================================================
 # LOAD MODEL
 # ============================================================
 
+_MODEL_CACHE = None
+
+
 def load_model():
+    """
+    Load the final LightGBM model.
 
-    if not MODEL_PATH.exists():
+    The Booster is cached in memory so subsequent transaction
+    analyses do not repeatedly parse the model file.
+    """
 
-        raise FileNotFoundError(
-            "\nFinal LightGBM model not found:\n"
-            f"{MODEL_PATH}\n\n"
-            "Run train_final_model.py first."
-        )
+    global _MODEL_CACHE
+
+
+    if _MODEL_CACHE is not None:
+
+        return _MODEL_CACHE
+
+
+    model_path = resolve_model_path()
+
 
     print(
         "\nLoading final LightGBM model..."
     )
 
     model = lgb.Booster(
-        model_file=str(MODEL_PATH)
+        model_file=str(model_path)
     )
+
 
     print(
         f"Model loaded successfully "
         f"({model.num_feature()} features)."
     )
+
+
+    _MODEL_CACHE = model
 
     return model
 
@@ -127,40 +377,51 @@ def load_model():
 # GET CATEGORICAL FEATURE NAMES
 # ============================================================
 
-def get_categorical_feature_names(model):
-
+def get_categorical_feature_names(
+    model,
+):
     """
     Recover categorical feature names from the saved
     LightGBM model.
 
-    LightGBM's dumped feature information contains a
-    non-empty 'values' field for categorical features.
+    LightGBM's dumped feature information contains a non-empty
+    'values' field for categorical features.
 
-    This avoids relying on pandas dtype inference during
-    inference.
+    This avoids relying on pandas dtype inference.
     """
 
-    dumped_model = model.dump_model()
-
-    feature_infos = dumped_model.get(
-        "feature_infos",
-        {}
+    dumped_model = (
+        model.dump_model()
     )
+
+
+    feature_infos = (
+        dumped_model.get(
+            "feature_infos",
+            {},
+        )
+    )
+
 
     categorical_features = []
 
-    for feature_name, info in feature_infos.items():
+
+    for feature_name, info in (
+        feature_infos.items()
+    ):
 
         values = info.get(
             "values",
-            []
+            [],
         )
+
 
         if values:
 
             categorical_features.append(
                 feature_name
             )
+
 
     return categorical_features
 
@@ -171,23 +432,32 @@ def get_categorical_feature_names(model):
 
 def prepare_features(
     transaction_df,
-    model
+    model,
 ):
+    """
+    Prepare one transaction using the exact feature schema
+    expected by the saved LightGBM model.
+    """
 
     print(
         "\nPreparing features for final model..."
     )
 
+
     # --------------------------------------------------------
     # Model feature schema
     # --------------------------------------------------------
 
-    model_features = model.feature_name()
+    model_features = (
+        model.feature_name()
+    )
+
 
     print(
         f"Model expects features: "
         f"{len(model_features)}"
     )
+
 
     # --------------------------------------------------------
     # Verify all model features exist
@@ -196,8 +466,10 @@ def prepare_features(
     missing_features = [
         feature
         for feature in model_features
-        if feature not in transaction_df.columns
+        if feature
+        not in transaction_df.columns
     ]
+
 
     if missing_features:
 
@@ -205,16 +477,21 @@ def prepare_features(
             "\nMissing model features:"
         )
 
-        for feature in missing_features[:30]:
+
+        for feature in (
+            missing_features[:30]
+        ):
 
             print(
                 f"  - {feature}"
             )
 
+
         raise ValueError(
             "\nInference dataset is missing "
             f"{len(missing_features)} model features."
         )
+
 
     # --------------------------------------------------------
     # Select EXACT model feature order
@@ -223,6 +500,7 @@ def prepare_features(
     X = transaction_df[
         model_features
     ].copy()
+
 
     # --------------------------------------------------------
     # Recover categorical feature names
@@ -234,10 +512,12 @@ def prepare_features(
         )
     )
 
+
     print(
         f"Categorical features recovered: "
         f"{len(categorical_features)}"
     )
+
 
     # --------------------------------------------------------
     # Recover pandas categorical definitions
@@ -246,8 +526,9 @@ def prepare_features(
     pandas_categories = getattr(
         model,
         "pandas_categorical",
-        None
+        None,
     )
+
 
     if pandas_categories is None:
 
@@ -256,10 +537,12 @@ def prepare_features(
             "pandas categorical definitions."
         )
 
+
     print(
         f"Stored categorical definitions: "
         f"{len(pandas_categories)}"
     )
+
 
     # --------------------------------------------------------
     # Safety check
@@ -277,23 +560,19 @@ def prepare_features(
             f"{len(pandas_categories)}"
         )
 
+
     # --------------------------------------------------------
-    # Reconstruct EXACT pandas category schema
-    #
-    # pandas_categorical preserves the category values
-    # used during model training.
-    #
-    # We assign those categories directly to the matching
-    # feature names in the same categorical-feature order.
+    # Reconstruct exact pandas categories
     # --------------------------------------------------------
 
     print(
         "\nReconstructing categorical schema..."
     )
 
+
     for feature_name, categories in zip(
         categorical_features,
-        pandas_categories
+        pandas_categories,
     ):
 
         if feature_name not in X.columns:
@@ -304,34 +583,42 @@ def prepare_features(
                 "in inference dataframe."
             )
 
-        # Convert source values to string only if the
-        # stored categories are strings.
-        #
-        # Otherwise preserve their native values.
+
         source = X[
             feature_name
         ]
+
 
         if len(categories) == 0:
 
             X[
                 feature_name
-            ] = source.astype("category")
+            ] = source.astype(
+                "category"
+            )
 
             continue
+
 
         # ----------------------------------------------------
         # Determine whether stored categories are strings
         # ----------------------------------------------------
 
         category_is_string = all(
-            isinstance(category, str)
+            isinstance(
+                category,
+                str,
+            )
             for category in categories
         )
 
+
         if category_is_string:
 
-            source = source.astype("string")
+            source = source.astype(
+                "string"
+            )
+
 
             X[
                 feature_name
@@ -351,15 +638,19 @@ def prepare_features(
                 )
             )
 
+
     # --------------------------------------------------------
     # Handle remaining columns
     # --------------------------------------------------------
 
     for feature_name in X.columns:
 
-        if feature_name in categorical_features:
+        if feature_name in (
+            categorical_features
+        ):
 
             continue
+
 
         # Boolean -> integer
         if X[
@@ -370,13 +661,12 @@ def prepare_features(
                 feature_name
             ] = X[
                 feature_name
-            ].astype("int8")
+            ].astype(
+                "int8"
+            )
 
-        # Object/string columns that are NOT categorical
-        #
-        # This should normally not happen because the model
-        # schema has already identified its categorical
-        # columns. We handle it defensively.
+
+        # Defensive conversion for object/string columns
         elif (
             X[
                 feature_name
@@ -395,14 +685,17 @@ def prepare_features(
                 X[
                     feature_name
                 ],
-                errors="coerce"
+                errors="coerce",
             )
+
 
     # --------------------------------------------------------
     # Final schema verification
     # --------------------------------------------------------
 
-    if list(X.columns) != list(
+    if list(
+        X.columns
+    ) != list(
         model_features
     ):
 
@@ -410,6 +703,7 @@ def prepare_features(
             "\nFeature order mismatch between "
             "inference dataframe and model."
         )
+
 
     # --------------------------------------------------------
     # Verify categorical columns
@@ -420,30 +714,355 @@ def prepare_features(
         for column in X.columns
         if isinstance(
             X[column].dtype,
-            pd.CategoricalDtype
+            pd.CategoricalDtype,
         )
     ]
+
 
     print(
         f"Categorical columns reconstructed: "
         f"{len(actual_categorical)}"
     )
 
-    if len(actual_categorical) != len(
+
+    if len(
+        actual_categorical
+    ) != len(
         categorical_features
     ):
 
         raise ValueError(
             "\nCategorical reconstruction failed.\n"
-            f"Expected: {len(categorical_features)}\n"
-            f"Actual: {len(actual_categorical)}"
+            f"Expected: "
+            f"{len(categorical_features)}\n"
+            f"Actual: "
+            f"{len(actual_categorical)}"
         )
+
 
     print(
         "\nFeature schema successfully reconstructed."
     )
 
+
     return X
+
+
+# ============================================================
+# FIND TRANSACTION IN LOCAL CSV
+# ============================================================
+
+def find_transaction_in_dataframe(
+    dataframe,
+    transaction_id,
+):
+    """
+    Find the requested transaction inside one CSV chunk.
+    """
+
+    if "TransactionID" not in dataframe.columns:
+
+        raise ValueError(
+            "TransactionID column not found "
+            "in the feature dataset."
+        )
+
+
+    transaction_ids = pd.to_numeric(
+        dataframe["TransactionID"],
+        errors="coerce",
+    )
+
+
+    matches = (
+        transaction_ids
+        == transaction_id
+    )
+
+
+    return dataframe.loc[
+        matches
+    ].copy()
+
+
+# ============================================================
+# FIND TRANSACTION FROM HUGGING FACE CSV
+# ============================================================
+
+def find_transaction_from_huggingface(
+    transaction_id,
+    model,
+):
+    """
+    Search features_base.csv hosted on Hugging Face.
+
+    IMPORTANT:
+    The complete 763 MB CSV is NOT loaded into memory.
+
+    Instead:
+
+        1. Read the model's exact 448 feature names.
+        2. Add TransactionID.
+        3. Read the CSV in chunks.
+        4. Search each chunk.
+        5. Stop immediately when the transaction is found.
+
+    This is substantially safer for Streamlit Cloud memory.
+    """
+
+    model_features = (
+        model.feature_name()
+    )
+
+
+    # --------------------------------------------------------
+    # Only load columns required for inference.
+    # --------------------------------------------------------
+
+    required_columns = list(
+        dict.fromkeys(
+            [
+                "TransactionID",
+                *model_features,
+            ]
+        )
+    )
+
+
+    print(
+        "\nSearching Hugging Face feature dataset..."
+    )
+
+
+    print(
+        f"Reading {len(required_columns)} "
+        f"required columns in chunks."
+    )
+
+
+    try:
+
+        reader = pd.read_csv(
+            HF_FEATURES_URL,
+            usecols=required_columns,
+            chunksize=CSV_CHUNK_SIZE,
+            low_memory=False,
+        )
+
+    except ValueError as error:
+
+        # This normally means the CSV does not contain one
+        # or more expected model features.
+
+        raise ValueError(
+            "\nThe Hugging Face feature dataset does not "
+            "match the saved model schema.\n\n"
+            f"Expected model features: "
+            f"{len(model_features)}\n\n"
+            f"CSV loading error:\n{error}"
+        ) from error
+
+
+    rows_scanned = 0
+
+
+    try:
+
+        for chunk_number, chunk in enumerate(
+            reader,
+            start=1,
+        ):
+
+            rows_scanned += len(
+                chunk
+            )
+
+
+            print(
+                f"Scanning feature chunk "
+                f"{chunk_number} "
+                f"({rows_scanned:,} rows scanned)..."
+            )
+
+
+            matches = (
+                find_transaction_in_dataframe(
+                    chunk,
+                    transaction_id,
+                )
+            )
+
+
+            if not matches.empty:
+
+                if len(matches) > 1:
+
+                    raise ValueError(
+                        f"\nMultiple rows found for "
+                        f"TransactionID "
+                        f"{transaction_id}."
+                    )
+
+
+                print(
+                    f"Transaction "
+                    f"{transaction_id} found."
+                )
+
+
+                return matches
+
+
+    except Exception:
+
+        raise
+
+
+    raise ValueError(
+        f"\nTransactionID "
+        f"{transaction_id} "
+        "was not found in features_base.csv."
+    )
+
+
+# ============================================================
+# LOAD LOCAL FEATURE DATASET
+# ============================================================
+
+def find_transaction_from_local_file(
+    transaction_id,
+    model,
+):
+    """
+    Local-development fallback.
+
+    The local CSV is also read in chunks to avoid unnecessarily
+    loading the entire feature dataset into RAM.
+    """
+
+    if not LOCAL_DATA_PATH.exists():
+
+        return None
+
+
+    model_features = (
+        model.feature_name()
+    )
+
+
+    required_columns = list(
+        dict.fromkeys(
+            [
+                "TransactionID",
+                *model_features,
+            ]
+        )
+    )
+
+
+    print(
+        "\nSearching local feature dataset..."
+    )
+
+
+    try:
+
+        reader = pd.read_csv(
+            LOCAL_DATA_PATH,
+            usecols=required_columns,
+            chunksize=CSV_CHUNK_SIZE,
+            low_memory=False,
+        )
+
+    except ValueError as error:
+
+        raise ValueError(
+            "\nLocal feature dataset does not match "
+            "the saved model schema.\n\n"
+            f"{error}"
+        ) from error
+
+
+    for chunk in reader:
+
+        matches = (
+            find_transaction_in_dataframe(
+                chunk,
+                transaction_id,
+            )
+        )
+
+
+        if not matches.empty:
+
+            if len(matches) > 1:
+
+                raise ValueError(
+                    f"\nMultiple rows found for "
+                    f"TransactionID "
+                    f"{transaction_id}."
+                )
+
+
+            print(
+                f"Transaction "
+                f"{transaction_id} found."
+            )
+
+
+            return matches
+
+
+    return None
+
+
+# ============================================================
+# FIND TRANSACTION
+# ============================================================
+
+def load_transaction(
+    transaction_id,
+    model,
+):
+    """
+    Find a transaction using:
+
+        1. Local project dataset if available
+        2. Hugging Face dataset otherwise
+
+    This makes the same module work both locally and on
+    Streamlit Cloud.
+    """
+
+    # --------------------------------------------------------
+    # Local development
+    # --------------------------------------------------------
+
+    if LOCAL_DATA_PATH.exists():
+
+        transaction = (
+            find_transaction_from_local_file(
+                transaction_id,
+                model,
+            )
+        )
+
+
+        if transaction is not None:
+
+            return transaction
+
+
+    # --------------------------------------------------------
+    # Streamlit Cloud / Hugging Face
+    # --------------------------------------------------------
+
+    return (
+        find_transaction_from_huggingface(
+            transaction_id,
+            model,
+        )
+    )
 
 
 # ============================================================
@@ -452,44 +1071,31 @@ def prepare_features(
 
 def get_risk_level(
     probability,
-    operating_threshold=DEFAULT_OPERATING_THRESHOLD
+    operating_threshold=(
+        DEFAULT_OPERATING_THRESHOLD
+    ),
 ):
-
     """
-    Convert fraud probability into a risk level using
-    the currently selected operating policy.
-
-    Policy:
-
-        LOW
-            probability < verification threshold
-
-        MEDIUM
-            verification threshold <= probability
-            < operating threshold
-
-        HIGH
-            probability >= operating threshold
-
-    The verification threshold is dynamically calculated
-    as 50% of the operating threshold.
+    Convert fraud probability into a risk level.
     """
 
-    # --------------------------------------------------------
-    # Validate threshold
-    # --------------------------------------------------------
-
-    if not 0.01 <= operating_threshold <= 0.99:
+    if not (
+        0.01
+        <= operating_threshold
+        <= 0.99
+    ):
 
         raise ValueError(
             "Operating threshold must be between "
             "0.01 and 0.99."
         )
 
+
     verify_threshold = (
         operating_threshold
         * VERIFY_THRESHOLD_RATIO
     )
+
 
     if probability >= operating_threshold:
 
@@ -510,35 +1116,31 @@ def get_risk_level(
 
 def get_action(
     probability,
-    operating_threshold=DEFAULT_OPERATING_THRESHOLD
+    operating_threshold=(
+        DEFAULT_OPERATING_THRESHOLD
+    ),
 ):
-
     """
-    Convert fraud probability into a business action
-    using the currently selected operating threshold.
-
-    Policy:
-
-        LOW    -> APPROVE
-        MEDIUM -> VERIFY
-        HIGH   -> BLOCK
+    Convert fraud probability into a business action.
     """
 
-    # --------------------------------------------------------
-    # Validate threshold
-    # --------------------------------------------------------
-
-    if not 0.01 <= operating_threshold <= 0.99:
+    if not (
+        0.01
+        <= operating_threshold
+        <= 0.99
+    ):
 
         raise ValueError(
             "Operating threshold must be between "
             "0.01 and 0.99."
         )
 
+
     verify_threshold = (
         operating_threshold
         * VERIFY_THRESHOLD_RATIO
     )
+
 
     if probability >= operating_threshold:
 
@@ -560,9 +1162,8 @@ def get_action(
 def generate_explanation(
     model,
     X,
-    top_n=TOP_EXPLANATIONS
+    top_n=TOP_EXPLANATIONS,
 ):
-
     """
     Use LightGBM prediction contributions.
 
@@ -575,34 +1176,45 @@ def generate_explanation(
         bias term
 
     Positive contribution:
-        pushes fraud risk upward
+        pushes fraud risk upward.
 
     Negative contribution:
-        pushes fraud risk downward
+        pushes fraud risk downward.
     """
 
     contributions = model.predict(
         X,
-        pred_contrib=True
+        pred_contrib=True,
     )
 
+
     # Single transaction
-    contributions = contributions[0]
+    contributions = (
+        contributions[0]
+    )
 
-    feature_names = model.feature_name()
 
-    # Last value is the bias/intercept
+    feature_names = (
+        model.feature_name()
+    )
+
+
+    # Last value is the bias/intercept.
     feature_contributions = (
         contributions[:-1]
     )
 
+
     explanation_df = pd.DataFrame(
         {
-            "feature": feature_names,
+            "feature":
+                feature_names,
+
             "contribution":
-                feature_contributions
+                feature_contributions,
         }
     )
+
 
     explanation_df[
         "absolute_contribution"
@@ -612,22 +1224,30 @@ def generate_explanation(
         ].abs()
     )
 
+
     explanation_df = (
         explanation_df
         .sort_values(
             "absolute_contribution",
-            ascending=False
+            ascending=False,
         )
-        .head(top_n)
+        .head(
+            top_n
+        )
     )
+
 
     explanations = []
 
-    for _, row in explanation_df.iterrows():
+
+    for _, row in (
+        explanation_df.iterrows()
+    ):
 
         contribution = float(
             row["contribution"]
         )
+
 
         if contribution > 0:
 
@@ -647,6 +1267,7 @@ def generate_explanation(
                 "had negligible effect"
             )
 
+
         explanations.append(
             {
                 "feature":
@@ -656,9 +1277,10 @@ def generate_explanation(
                     contribution,
 
                 "direction":
-                    direction
+                    direction,
             }
         )
+
 
     return explanations
 
@@ -669,8 +1291,23 @@ def generate_explanation(
 
 def analyze_transaction(
     transaction_id,
-    operating_threshold=DEFAULT_OPERATING_THRESHOLD
+    operating_threshold=(
+        DEFAULT_OPERATING_THRESHOLD
+    ),
 ):
+    """
+    Complete FineX transaction analysis pipeline.
+
+    Returns:
+
+        transaction_id
+        fraud_probability
+        operating_threshold
+        verify_threshold
+        risk_level
+        recommended_action
+        explanations
+    """
 
     print(
         "\n" + "=" * 70
@@ -684,31 +1321,67 @@ def analyze_transaction(
         "=" * 70
     )
 
+
     # --------------------------------------------------------
-    # Validate dynamic operating threshold
+    # Validate transaction ID
     # --------------------------------------------------------
 
-    if not 0.01 <= operating_threshold <= 0.99:
+    try:
+
+        transaction_id = int(
+            transaction_id
+        )
+
+    except (
+        TypeError,
+        ValueError,
+    ):
+
+        raise ValueError(
+            "TransactionID must be an integer."
+        )
+
+
+    if transaction_id < 0:
+
+        raise ValueError(
+            "TransactionID must be a non-negative integer."
+        )
+
+
+    # --------------------------------------------------------
+    # Validate operating threshold
+    # --------------------------------------------------------
+
+    if not (
+        0.01
+        <= operating_threshold
+        <= 0.99
+    ):
 
         raise ValueError(
             "Operating threshold must be between "
             "0.01 and 0.99."
         )
 
+
     verify_threshold = (
         operating_threshold
         * VERIFY_THRESHOLD_RATIO
     )
+
 
     print(
         f"\nOperating threshold: "
         f"{operating_threshold:.2f}"
     )
 
+
     print(
         f"Verification threshold: "
         f"{verify_threshold:.2f}"
     )
+
 
     # --------------------------------------------------------
     # Load model
@@ -716,50 +1389,25 @@ def analyze_transaction(
 
     model = load_model()
 
+
     # --------------------------------------------------------
-    # Load feature dataset
+    # Load requested transaction
     # --------------------------------------------------------
 
-    if not DATA_PATH.exists():
-
-        raise FileNotFoundError(
-            "\nFeature dataset not found:\n"
-            f"{DATA_PATH}"
-        )
-
-    print(
-        "\nLoading transaction features..."
+    transaction = load_transaction(
+        transaction_id,
+        model,
     )
 
-    df = pd.read_csv(
-        DATA_PATH
-    )
 
-    print(
-        f"Feature dataset loaded "
-        f"({len(df):,} rows, "
-        f"{len(df.columns):,} columns)."
-    )
-
-    # --------------------------------------------------------
-    # Verify TransactionID
-    # --------------------------------------------------------
-
-    if "TransactionID" not in df.columns:
+    if transaction is None:
 
         raise ValueError(
-            "TransactionID column not found "
-            "in features_base.csv."
+            f"\nTransactionID "
+            f"{transaction_id} "
+            "could not be loaded."
         )
 
-    # --------------------------------------------------------
-    # Find transaction
-    # --------------------------------------------------------
-
-    transaction = df[
-        df["TransactionID"]
-        == transaction_id
-    ].copy()
 
     if transaction.empty:
 
@@ -769,18 +1417,12 @@ def analyze_transaction(
             "was not found."
         )
 
-    if len(transaction) > 1:
-
-        raise ValueError(
-            f"\nMultiple rows found for "
-            f"TransactionID "
-            f"{transaction_id}."
-        )
 
     print(
         f"Transaction "
         f"{transaction_id} found."
     )
+
 
     # --------------------------------------------------------
     # Prepare exact model input
@@ -788,8 +1430,9 @@ def analyze_transaction(
 
     X = prepare_features(
         transaction,
-        model
+        model,
     )
+
 
     # --------------------------------------------------------
     # Predict
@@ -799,11 +1442,22 @@ def analyze_transaction(
         "\nRunning fraud prediction..."
     )
 
+
     probability = float(
         model.predict(
             X
         )[0]
     )
+
+
+    probability = min(
+        max(
+            probability,
+            0.0,
+        ),
+        1.0,
+    )
+
 
     # --------------------------------------------------------
     # Decision layer
@@ -811,24 +1465,27 @@ def analyze_transaction(
 
     risk_level = get_risk_level(
         probability,
-        operating_threshold
+        operating_threshold,
     )
+
 
     action = get_action(
         probability,
-        operating_threshold
+        operating_threshold,
     )
 
+
     # --------------------------------------------------------
-    # Explanation
+    # Explainability
     # --------------------------------------------------------
 
     explanations = (
         generate_explanation(
             model,
-            X
+            X,
         )
     )
+
 
     # ========================================================
     # DISPLAY RESULT
@@ -846,35 +1503,42 @@ def analyze_transaction(
         "-" * 70
     )
 
+
     print(
-        f"\nTransaction ID:       "
+        f"\nTransaction ID:        "
         f"{transaction_id}"
     )
 
+
     print(
-        f"Fraud Probability:    "
+        f"Fraud Probability:     "
         f"{probability * 100:.2f}%"
     )
+
 
     print(
         f"Verification Threshold:"
         f" {verify_threshold:.2f}"
     )
 
+
     print(
-        f"Operating Threshold:  "
+        f"Operating Threshold:   "
         f"{operating_threshold:.2f}"
     )
 
+
     print(
-        f"Risk Level:           "
+        f"Risk Level:            "
         f"{risk_level}"
     )
 
+
     print(
-        f"Recommended Action:   "
+        f"Recommended Action:    "
         f"{action}"
     )
+
 
     # ========================================================
     # WHY?
@@ -892,6 +1556,7 @@ def analyze_transaction(
         "-" * 70
     )
 
+
     if not explanations:
 
         print(
@@ -902,7 +1567,7 @@ def analyze_transaction(
 
         for index, explanation in enumerate(
             explanations,
-            start=1
+            start=1,
         ):
 
             print(
@@ -910,15 +1575,18 @@ def analyze_transaction(
                 f"{explanation['feature']}"
             )
 
+
             print(
                 f"   Contribution: "
                 f"{explanation['contribution']:+.6f}"
             )
 
+
             print(
                 f"   Effect: "
                 f"{explanation['direction']}"
             )
+
 
     # ========================================================
     # RISK RESPONSE
@@ -936,16 +1604,19 @@ def analyze_transaction(
         "-" * 70
     )
 
+
     if action == "BLOCK":
 
         print(
             "\nBLOCK transaction."
         )
 
+
         print(
             "Reason: Fraud probability "
             "crosses the operating block threshold."
         )
+
 
         print(
             "Recommended control: "
@@ -953,11 +1624,13 @@ def analyze_transaction(
             "for fraud investigation."
         )
 
+
     elif action == "VERIFY":
 
         print(
             "\nVERIFY transaction."
         )
+
 
         print(
             "Reason: Transaction shows "
@@ -965,11 +1638,13 @@ def analyze_transaction(
             "does not cross the operating block threshold."
         )
 
+
         print(
             "Recommended control: "
             "additional authentication "
             "or customer verification."
         )
+
 
     else:
 
@@ -977,16 +1652,19 @@ def analyze_transaction(
             "\nAPPROVE transaction."
         )
 
+
         print(
             "Reason: Fraud probability is "
             "below the verification threshold."
         )
+
 
         print(
             "Recommended control: "
             "allow transaction while "
             "continuing normal monitoring."
         )
+
 
     # ========================================================
     # FINAL
@@ -1003,6 +1681,7 @@ def analyze_transaction(
     print(
         "=" * 70
     )
+
 
     return {
         "transaction_id":
@@ -1024,7 +1703,7 @@ def analyze_transaction(
             action,
 
         "explanations":
-            explanations
+            explanations,
     }
 
 
@@ -1038,15 +1717,18 @@ def main():
         "\nFineX Transaction Risk Analyzer"
     )
 
+
     transaction_id_input = input(
         "\nEnter TransactionID to analyze: "
     ).strip()
+
 
     if not transaction_id_input:
 
         raise ValueError(
             "TransactionID cannot be empty."
         )
+
 
     try:
 
@@ -1060,15 +1742,12 @@ def main():
             "TransactionID must be an integer."
         )
 
-    # --------------------------------------------------------
-    # CLI uses the default operating threshold.
-    #
-    # Streamlit can supply its own dynamic threshold.
-    # --------------------------------------------------------
 
     analyze_transaction(
         transaction_id,
-        operating_threshold=DEFAULT_OPERATING_THRESHOLD
+        operating_threshold=(
+            DEFAULT_OPERATING_THRESHOLD
+        ),
     )
 
 
