@@ -229,3 +229,4 @@ models/*.joblib
 models/*.bin
 
 models/*.txt
+!models/lightgbm_final.txt
