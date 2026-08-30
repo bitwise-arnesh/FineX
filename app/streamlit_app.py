@@ -24,33 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.risk_decision import analyze_transaction
 
 
-# ============================================================
-# HUGGING FACE CONFIGURATION
-# ============================================================
-#
-# FineX deployment:
-#
-# GitHub:
-#   bitwise-arnesh/FineX
-#
-# Streamlit entry point:
-#   app/streamlit_app.py
-#
-# Large data artifacts should NOT be required to live inside
-# the GitHub repository.
-#
-# Put final_test_predictions.csv on Hugging Face and point
-# this URL to the RAW file.
-#
-# Example:
-#
-# https://huggingface.co/datasets/YOUR_USERNAME/YOUR_DATASET/
-# resolve/main/final_test_predictions.csv
-#
-# IMPORTANT:
-# Replace ONLY the URL below with your actual Hugging Face
-# raw file URL.
-# ============================================================
+
 
 HUGGINGFACE_RAW_BASE_URL = (
     "https://huggingface.co/datasets/arneshbera/FineX-storage/"
@@ -61,16 +35,7 @@ HF_TEST_PREDICTIONS_URL = (
     "resolve/main/final_test_predictions.csv"
 )
 
-# ============================================================
-# LOCAL FALLBACK PATH
-# ============================================================
-#
-# This allows the application to continue working locally if
-# final_test_predictions.csv is present in the normal project
-# structure.
-#
-# Streamlit Cloud will use the Hugging Face URL above.
-# ============================================================
+
 
 LOCAL_TEST_PREDICTIONS_PATH = (
     PROJECT_ROOT
